@@ -4,6 +4,7 @@ import sys
 import subprocess
 import json
 import time
+import re
 from pathlib import Path
 
 import requests
@@ -49,7 +50,7 @@ def execute_command(cmd):
             shell=True,
             capture_output=True,
             text=True,
-            timeout=90  # 增加超时时间
+            timeout=90
         )
         stdout = result.stdout
         stderr = result.stderr
@@ -89,8 +90,27 @@ def write_file(path, content):
         print(error_msg)
         return error_msg
 
+def parse_action(response):
+    """
+    从 Qwen 的回复中解析出操作指令
+    返回: (action_type, action_content) 或 (None, None)
+    """
+    # 正则匹配三种操作
+    shell_match = re.search(r"EXECUTE_SHELL:\s*(.+?)(?:\n|$)", response, re.IGNORECASE)
+    read_match = re.search(r"READ_FILE:\s*(.+?)(?:\n|$)", response, re.IGNORECASE)
+    write_match = re.search(r"WRITE_FILE:\s*(.+?)(?:\n|$)", response, re.IGNORECASE)
+
+    if shell_match:
+        return "shell", shell_match.group(1).strip()
+    elif read_match:
+        return "read", read_match.group(1).strip()
+    elif write_match:
+        return "write", write_match.group(1).strip()
+
+    return None, None
+
 def main():
-    print("🚀 欢迎使用 Qwen Agent CLI 工具 v2")
+    print("🚀 欢迎使用 Qwen Agent CLI 工具 v3")
     print("请输入你的任务描述（输入 'quit' 退出）：")
 
     # 对话历史
@@ -137,38 +157,39 @@ def main():
                 break
 
             # 检查是否是澄清问题
-            if not any(op in response for op in ["EXECUTE_SHELL:", "READ_FILE:", "WRITE_FILE:"]):
+            action_type, action_content = parse_action(response)
+            if action_type is None:
                 # 视为需要用户澄清
                 clarification = input("❓ 请补充信息: ").strip()
                 conversation.append({"role": "user", "content": clarification})
                 continue
 
-            # 解析操作
+            # 执行解析出的操作
             try:
-                if response.startswith("EXECUTE_SHELL:"):
-                    cmd = response[len("EXECUTE_SHELL:"):].strip()
+                if action_type == "shell":
+                    cmd = action_content
                     stdout, stderr, code = execute_command(cmd)
-                    # 将详细结果返回给 Qwen，以便它做下一步决策
                     result_str = f"[SHELL_RESULT]\nExit Code: {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
                     conversation.append({"role": "user", "content": result_str})
 
-                elif response.startswith("READ_FILE:"):
-                    path = response[len("READ_FILE:"):].strip()
+                elif action_type == "read":
+                    path = action_content
                     content = read_file(path)
                     result_str = f"[FILE_CONTENT]\nPath: {path}\nContent:\n{content}"
                     conversation.append({"role": "user", "content": result_str})
 
-                elif response.startswith("WRITE_FILE:"):
-                    parts = response[len("WRITE_FILE:"):].split('|', 1)
+                elif action_type == "write":
+                    parts = action_content.split('|', 1)
                     if len(parts) != 2:
                         result = "❌ WRITE_FILE 格式错误，应为: WRITE_FILE: /path | 内容"
                     else:
                         path, content = parts[0].strip(), parts[1].strip()
                         result = write_file(path, content)
-                    conversation.append({"role": "user", "content": f"[WRITE_RESULT]\n{result}"})
+                    result_str = f"[WRITE_RESULT]\n{result}"
+                    conversation.append({"role": "user", "content": result_str})
 
                 else:
-                    error_msg = "⚠️ 未知操作指令"
+                    error_msg = "⚠️ 解析出未知操作类型"
                     print(error_msg)
                     conversation.append({"role": "user", "content": error_msg})
 
