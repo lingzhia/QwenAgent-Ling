@@ -95,12 +95,18 @@ def parse_action(response):
     从 Qwen 的回复中解析出操作指令
     返回: (action_type, action_content) 或 (None, None)
     """
+    if not response or not response.strip():
+        return None, None
+        
     # 正则匹配三种操作
-    shell_match = re.search(r"EXECUTE_SHELL:\s*(.+?)(?:\n|$)", response, re.IGNORECASE)
-    read_match = re.search(r"READ_FILE:\s*(.+?)(?:\n|$)", response, re.IGNORECASE)
-    write_match = re.search(r"WRITE_FILE:\s*(.+?)(?:\n|$)", response, re.IGNORECASE)
+    shell_match = re.search(r"EXECUTE_SHELL:\s*(.+?)(?:\n|$)", response, re.IGNORECASE | re.DOTALL)
+    read_match = re.search(r"READ_FILE:\s*(.+?)(?:\n|$)", response, re.IGNORECASE | re.DOTALL)
+    write_match = re.search(r"WRITE_FILE:\s*(.+?)(?:\n|$)", response, re.IGNORECASE | re.DOTALL)
+    complete_match = re.search(r"TASK_COMPLETE:\s*(.*)", response, re.IGNORECASE | re.DOTALL)
 
-    if shell_match:
+    if complete_match:
+        return "complete", complete_match.group(1).strip()
+    elif shell_match:
         return "shell", shell_match.group(1).strip()
     elif read_match:
         return "read", read_match.group(1).strip()
@@ -110,7 +116,7 @@ def parse_action(response):
     return None, None
 
 def main():
-    print("🚀 欢迎使用 Qwen Agent CLI 工具 v3")
+    print("🚀 欢迎使用 Qwen Agent CLI 工具 v4")
     print("请输入你的任务描述（输入 'quit' 退出）：")
 
     # 对话历史
@@ -141,7 +147,13 @@ def main():
 
         conversation.append({"role": "user", "content": user_input})
 
-        while True:
+        max_steps = 20  # 防止无限循环的步骤限制
+        step_count = 0
+        
+        while step_count < max_steps:
+            step_count += 1
+            print(f"\n🔄 步骤 #{step_count}")
+            
             # 调用 Qwen 获取下一步操作
             response = call_qwen(conversation)
             if not response:
@@ -151,55 +163,50 @@ def main():
             print(f"\n🧠 Qwen: {response}")
             conversation.append({"role": "assistant", "content": response})
 
-            # 检查是否完成
-            if response.strip().startswith("TASK_COMPLETE:"):
-                print("✅ 任务已完成！")
-                break
-
-            # 检查是否是澄清问题
+            # 解析操作
             action_type, action_content = parse_action(response)
-            if action_type is None:
-                # 视为需要用户澄清
-                clarification = input("❓ 请补充信息: ").strip()
-                conversation.append({"role": "user", "content": clarification})
-                continue
-
-            # 执行解析出的操作
-            try:
-                if action_type == "shell":
-                    cmd = action_content
-                    stdout, stderr, code = execute_command(cmd)
-                    result_str = f"[SHELL_RESULT]\nExit Code: {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-                    conversation.append({"role": "user", "content": result_str})
-
-                elif action_type == "read":
-                    path = action_content
-                    content = read_file(path)
-                    result_str = f"[FILE_CONTENT]\nPath: {path}\nContent:\n{content}"
-                    conversation.append({"role": "user", "content": result_str})
-
-                elif action_type == "write":
-                    parts = action_content.split('|', 1)
-                    if len(parts) != 2:
-                        result = "❌ WRITE_FILE 格式错误，应为: WRITE_FILE: /path | 内容"
-                    else:
-                        path, content = parts[0].strip(), parts[1].strip()
-                        result = write_file(path, content)
-                    result_str = f"[WRITE_RESULT]\n{result}"
-                    conversation.append({"role": "user", "content": result_str})
-
+            
+            if action_type == "complete":
+                print(f"✅ 任务已完成！结果: {action_content}")
+                break
+            elif action_type == "shell":
+                cmd = action_content
+                stdout, stderr, code = execute_command(cmd)
+                result_str = f"[SHELL_RESULT]\nExit Code: {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+                conversation.append({"role": "user", "content": result_str})
+            elif action_type == "read":
+                path = action_content
+                content = read_file(path)
+                result_str = f"[FILE_CONTENT]\nPath: {path}\nContent:\n{content}"
+                conversation.append({"role": "user", "content": result_str})
+            elif action_type == "write":
+                parts = action_content.split('|', 1)
+                if len(parts) != 2:
+                    result = "❌ WRITE_FILE 格式错误，应为: WRITE_FILE: /path | 内容"
                 else:
-                    error_msg = "⚠️ 解析出未知操作类型"
-                    print(error_msg)
-                    conversation.append({"role": "user", "content": error_msg})
+                    path, content = parts[0].strip(), parts[1].strip()
+                    result = write_file(path, content)
+                result_str = f"[WRITE_RESULT]\n{result}"
+                conversation.append({"role": "user", "content": result_str})
+            else:
+                # 无法解析操作，可能是澄清问题或解释性文字
+                print("🤔 Qwen 似乎没有提供明确的操作指令，询问用户是否需要继续...")
+                user_choice = input("是否继续等待 Qwen 指令？(y/n，默认y): ").strip().lower()
+                if user_choice == 'n':
+                    print("手动终止当前任务。")
+                    break
+                else:
+                    # 将当前响应作为信息反馈，让 Qwen 知道它需要提供操作
+                    conversation.append({"role": "user", "content": "请提供下一步操作指令，或以 TASK_COMPLETE: 开头说明任务完成。"})
 
-            except Exception as e:
-                error_msg = f"❌ 执行操作时出错: {e}"
-                print(error_msg)
-                conversation.append({"role": "user", "content": error_msg})
+        if step_count >= max_steps:
+            print(f"⚠️ 达到最大步骤限制 ({max_steps})，终止当前任务。")
 
         # 一轮任务结束，等待新任务
         print("\n📌 请输入下一个任务（或 quit 退出）：")
 
 if __name__ == "__main__":
     main()
+
+
+
