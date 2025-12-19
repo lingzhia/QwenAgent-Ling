@@ -5,6 +5,8 @@ import subprocess
 import json
 import time
 import re
+import csv
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -41,9 +43,11 @@ def call_qwen(messages):
         print(f"⚠️ Qwen API 调用失败: {e}", file=sys.stderr)
         return None
 
-def execute_command(cmd):
-    """执行 shell 命令，返回 (stdout, stderr, returncode)"""
+def execute_command(cmd, session_id):
+    """执行 shell 命令，返回 (stdout, stderr, returncode)，并记录操作"""
     print(f"🔧 执行命令: {cmd}")
+    
+    start_time = time.time()
     try:
         result = subprocess.run(
             cmd,
@@ -55,40 +59,117 @@ def execute_command(cmd):
         stdout = result.stdout
         stderr = result.stderr
         code = result.returncode
+        duration = round(time.time() - start_time, 3)
+        
         print(f"📤 命令执行结果:\nExit Code: {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+        
+        # 记录操作到 CSV
+        log_action(session_id, "shell", "-", cmd, code, code == 0, duration)
+        
         return stdout, stderr, code
     except subprocess.TimeoutExpired:
         error_msg = "命令执行超时"
+        duration = round(time.time() - start_time, 3)
         print(f"📤 命令执行结果:\nSTDERR:\n{error_msg}")
+        
+        # 记录超时操作
+        log_action(session_id, "shell", "-", cmd, -1, False, duration)
+        
         return "", error_msg, -1
     except Exception as e:
         error_msg = str(e)
+        duration = round(time.time() - start_time, 3)
         print(f"📤 命令执行结果:\nSTDERR:\n{error_msg}")
+        
+        # 记录异常操作
+        log_action(session_id, "shell", "-", cmd, -1, False, duration)
+        
         return "", error_msg, -1
 
-def read_file(path):
+def read_file(path, session_id):
     p = Path(path)
+    start_time = time.time()
     if p.exists():
         content = p.read_text(encoding='utf-8')
+        duration = round(time.time() - start_time, 3)
         print(f"📖 读取文件: {path}\n内容:\n{content}")
+        
+        # 记录操作
+        log_action(session_id, "read", path, "", None, True, duration)
+        
         return content
     else:
         error_msg = f"❌ 文件不存在: {path}"
+        duration = round(time.time() - start_time, 3)
         print(error_msg)
+        
+        # 记录失败操作
+        log_action(session_id, "read", path, "", None, False, duration)
+        
         return error_msg
 
-def write_file(path, content):
+def write_file(path, content, session_id):
     p = Path(path)
+    start_time = time.time()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding='utf-8')
         msg = f"✅ 已写入文件: {path}"
+        duration = round(time.time() - start_time, 3)
         print(msg)
+        
+        # 记录操作
+        log_action(session_id, "write", path, content[:100] + "..." if len(content) > 100 else content, None, True, duration)
+        
         return msg
     except Exception as e:
         error_msg = f"❌ 写入文件失败: {e}"
+        duration = round(time.time() - start_time, 3)
         print(error_msg)
+        
+        # 记录失败操作
+        log_action(session_id, "write", path, "", None, False, duration)
+        
         return error_msg
+
+def log_action(session_id, action_type, target, command_or_content, exit_code, success, duration_sec):
+    """记录操作到 CSV 文件"""
+    logs_dir = Path("logs")
+    logs_dir.mkdir(exist_ok=True)
+    
+    # 使用会话ID生成操作日志文件名
+    actions_file = logs_dir / f"actions_{session_id}.csv"
+    
+    # 如果文件不存在，写入表头
+    write_header = not actions_file.exists()
+    
+    with open(actions_file, mode='a', newline='', encoding='utf-8') as csvfile:
+        fieldnames = ['timestamp', 'action_type', 'target', 'command_or_content', 'exit_code', 'success', 'duration_sec', 'session_id']
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        
+        if write_header:
+            writer.writeheader()
+        
+        writer.writerow({
+            'timestamp': datetime.now().isoformat(),
+            'action_type': action_type,
+            'target': target,
+            'command_or_content': command_or_content.replace('\n', '\\n'),  # 避免换行破坏CSV格式
+            'exit_code': exit_code,
+            'success': success,
+            'duration_sec': duration_sec,
+            'session_id': session_id
+        })
+
+def log_conversation(session_id, role, content):
+    """记录对话到 JSONL 文件"""
+    logs_dir = Path("logs")
+    logs_dir.mkdir(exist_ok=True)
+    
+    session_file = logs_dir / f"session_{session_id}.jsonl"
+    
+    with open(session_file, mode='a', encoding='utf-8') as f:
+        f.write(json.dumps({"role": role, "content": content}, ensure_ascii=False) + '\n')
 
 def parse_action(response):
     """
@@ -116,10 +197,13 @@ def parse_action(response):
     return None, None
 
 def main():
-    print("🚀 欢迎使用 Qwen Agent CLI 工具 v4")
+    print("🚀 欢迎使用 Qwen Agent CLI 工具 v5")
     print("请输入你的任务描述（输入 'quit' 退出）：")
 
-    # 对话历史
+    # 生成会话ID（时间戳）
+    session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    
+    # 初始化对话历史
     conversation = [
         {
             "role": "system",
@@ -136,6 +220,9 @@ def main():
             )
         }
     ]
+    
+    # 记录初始系统消息
+    log_conversation(session_id, "system", conversation[0]["content"])
 
     while True:
         user_input = input("\n👤 你的任务: ").strip()
@@ -146,6 +233,7 @@ def main():
             continue
 
         conversation.append({"role": "user", "content": user_input})
+        log_conversation(session_id, "user", user_input)
 
         max_steps = 20  # 防止无限循环的步骤限制
         step_count = 0
@@ -162,6 +250,7 @@ def main():
 
             print(f"\n🧠 Qwen: {response}")
             conversation.append({"role": "assistant", "content": response})
+            log_conversation(session_id, "assistant", response)
 
             # 解析操作
             action_type, action_content = parse_action(response)
@@ -171,23 +260,26 @@ def main():
                 break
             elif action_type == "shell":
                 cmd = action_content
-                stdout, stderr, code = execute_command(cmd)
+                stdout, stderr, code = execute_command(cmd, session_id)
                 result_str = f"[SHELL_RESULT]\nExit Code: {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
                 conversation.append({"role": "user", "content": result_str})
+                log_conversation(session_id, "user", result_str)
             elif action_type == "read":
                 path = action_content
-                content = read_file(path)
+                content = read_file(path, session_id)
                 result_str = f"[FILE_CONTENT]\nPath: {path}\nContent:\n{content}"
                 conversation.append({"role": "user", "content": result_str})
+                log_conversation(session_id, "user", result_str)
             elif action_type == "write":
                 parts = action_content.split('|', 1)
                 if len(parts) != 2:
                     result = "❌ WRITE_FILE 格式错误，应为: WRITE_FILE: /path | 内容"
                 else:
                     path, content = parts[0].strip(), parts[1].strip()
-                    result = write_file(path, content)
+                    result = write_file(path, content, session_id)
                 result_str = f"[WRITE_RESULT]\n{result}"
                 conversation.append({"role": "user", "content": result_str})
+                log_conversation(session_id, "user", result_str)
             else:
                 # 无法解析操作，可能是澄清问题或解释性文字
                 print("🤔 Qwen 似乎没有提供明确的操作指令，询问用户是否需要继续...")
@@ -197,7 +289,9 @@ def main():
                     break
                 else:
                     # 将当前响应作为信息反馈，让 Qwen 知道它需要提供操作
-                    conversation.append({"role": "user", "content": "请提供下一步操作指令，或以 TASK_COMPLETE: 开头说明任务完成。"})
+                    feedback = "请提供下一步操作指令，或以 TASK_COMPLETE: 开头说明任务完成。"
+                    conversation.append({"role": "user", "content": feedback})
+                    log_conversation(session_id, "user", feedback)
 
         if step_count >= max_steps:
             print(f"⚠️ 达到最大步骤限制 ({max_steps})，终止当前任务。")
@@ -207,6 +301,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
