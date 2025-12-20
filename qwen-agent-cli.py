@@ -11,13 +11,31 @@ from pathlib import Path
 
 import requests
 
-# 配置
-API_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation"
-MODEL = "qwen-max"
-API_KEY = os.getenv("DASHSCOPE_API_KEY")
+
+def load_config(config_path="config.json"):
+    """Load configuration from JSON file"""
+    try:
+        with open(config_path, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+        return config
+    except FileNotFoundError:
+        print(f"❌ 配置文件 {config_path} 未找到", file=sys.stderr)
+        sys.exit(1)
+    except json.JSONDecodeError:
+        print(f"❌ 配置文件 {config_path} 格式错误", file=sys.stderr)
+        sys.exit(1)
+
+
+# Load configuration
+config = load_config()
+llm_config = config["llm_config"]
+API_URL = llm_config["api_url"]
+MODEL = llm_config["model"]
+API_KEY_ENV_VAR = llm_config.get("api_key_env_var", "DASHSCOPE_API_KEY")
+API_KEY = os.getenv(API_KEY_ENV_VAR)
 
 if not API_KEY:
-    print("❌ 请设置环境变量 DASHSCOPE_API_KEY", file=sys.stderr)
+    print(f"❌ 请设置环境变量 {API_KEY_ENV_VAR}", file=sys.stderr)
     sys.exit(1)
 
 def call_qwen(messages):
@@ -25,23 +43,99 @@ def call_qwen(messages):
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json"
     }
-    payload = {
-        "model": MODEL,
-        "input": {
-            "messages": messages
-        },
-        "parameters": {
-            "result_format": "message"
+
+    # Determine API format based on the API URL
+    if "dashscope.aliyuncs.com" in API_URL:
+        # Aliyun DashScope format
+        payload = {
+            "model": MODEL,
+            "input": {
+                "messages": messages
+            },
+            "parameters": llm_config.get("parameters", {"result_format": "message"})
         }
-    }
-    try:
-        response = requests.post(API_URL, headers=headers, json=payload, timeout=60)
-        response.raise_for_status()
-        data = response.json()
-        return data['output']['choices'][0]['message']['content']
-    except Exception as e:
-        print(f"⚠️ Qwen API 调用失败: {e}", file=sys.stderr)
-        return None
+        try:
+            response = requests.post(API_URL, headers=headers, json=payload, timeout=60)
+            response.raise_for_status()
+            data = response.json()
+            return data['output']['choices'][0]['message']['content']
+        except Exception as e:
+            print(f"⚠️ DashScope API 调用失败: {e}", file=sys.stderr)
+            return None
+
+    elif "api.openai.com" in API_URL or "jeniya.cn" in API_URL:
+        # OpenAI compatible format (including jeniya.cn)
+        payload = {
+            "model": MODEL,
+            "messages": messages
+        }
+
+        # Add any parameters from config (like temperature)
+        params = llm_config.get("parameters", {})
+        payload.update(params)
+
+        try:
+            response = requests.post(API_URL, headers=headers, json=payload, timeout=60)
+            response.raise_for_status()
+            data = response.json()
+            return data['choices'][0]['message']['content']
+        except Exception as e:
+            print(f"⚠️ OpenAI/jeniya.cn API 调用失败: {e}", file=sys.stderr)
+            return None
+
+    elif "api.anthropic.com" in API_URL:
+        # Anthropic Claude format
+        # Convert messages to Anthropic format
+        anthropic_messages = []
+        system_message = None
+
+        for msg in messages:
+            if msg["role"] == "system":
+                system_message = msg["content"]
+            else:
+                anthropic_messages.append({
+                    "role": "user" if msg["role"] == "user" else "assistant",
+                    "content": [{"type": "text", "text": msg["content"]}]
+                })
+
+        payload = {
+            "model": MODEL,
+            "messages": anthropic_messages,
+            "max_tokens": 1024
+        }
+
+        if system_message:
+            payload["system"] = system_message
+
+        headers["x-api-key"] = API_KEY  # Anthropic uses x-api-key header
+        del headers["Authorization"]  # Remove Authorization header for Anthropic
+
+        try:
+            response = requests.post(API_URL, headers=headers, json=payload, timeout=60)
+            response.raise_for_status()
+            data = response.json()
+            return "".join([block["text"] for block in data['content']])
+        except Exception as e:
+            print(f"⚠️ Anthropic API 调用失败: {e}", file=sys.stderr)
+            return None
+
+    else:
+        # Default to DashScope format for other APIs
+        payload = {
+            "model": MODEL,
+            "input": {
+                "messages": messages
+            },
+            "parameters": llm_config.get("parameters", {"result_format": "message"})
+        }
+        try:
+            response = requests.post(API_URL, headers=headers, json=payload, timeout=60)
+            response.raise_for_status()
+            data = response.json()
+            return data['output']['choices'][0]['message']['content']
+        except Exception as e:
+            print(f"⚠️ API 调用失败: {e}", file=sys.stderr)
+            return None
 
 def execute_command(cmd, session_id):
     """执行 shell 命令，返回 (stdout, stderr, returncode)，并记录操作"""

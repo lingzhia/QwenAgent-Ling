@@ -1,0 +1,2 @@
+timestamp,action_type,target,command_or_content,exit_code,success,duration_sec,session_id
+2025-12-20T12:01:23.025576,shell,-,ls -la,0,True,0.003,20251220_120105
